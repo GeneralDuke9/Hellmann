@@ -262,7 +262,7 @@ def print_update_summary(update: list[Update]):
 
 
 def main():
-    start_date = datetime.date(2023, 11, 1)
+    start_date = datetime.date(2026, 11, 1)
     date_to_fetch = datetime.date.today() - datetime.timedelta(days=1)
     update = get_knmi_update(start_date, date_to_fetch)
     today_update = update[date_to_fetch]
