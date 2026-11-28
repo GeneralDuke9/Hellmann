@@ -5,6 +5,7 @@ import os
 import smtplib
 import ssl
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -47,8 +48,41 @@ STATIONS_MAPPING = {
     377: "Ell",
     380: "Maastricht",
     391: "Arcen",
+    392: "Horst"
 }
 
+def _parse_list(value: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+@dataclass(slots=True, frozen=True)
+class Config:
+    send_mails: bool
+    sender_username: str
+    sender_password: str = field(repr=False)  # keep it out of printed output
+    recipients: tuple[str, ...]
+    board_recipients: tuple[str, ...]
+
+    @classmethod
+    def from_env(cls) -> Config:
+        config = cls(
+            send_mails=os.getenv("SEND_MAILS", "").strip() == "1",
+            sender_username=os.getenv("SENDER_USERNAME", "").strip(),
+            sender_password=os.getenv("SENDER_PASSWORD", ""),
+            recipients=_parse_list(os.getenv("RECIPIENTS", "")),
+            board_recipients=_parse_list(os.getenv("BOARD_RECIPIENTS", "")),
+        )
+
+        if config.send_mails:
+            required = {
+                "SENDER_USERNAME": config.sender_username,
+                "SENDER_PASSWORD": config.sender_password,
+            }
+            missing = [name for name, value in required.items() if not value]
+            if missing:
+                raise ValueError(f"Missing environment variables: {', '.join(missing)}")
+
+        return config
 
 @dataclass(slots=True)
 class Station:
@@ -129,41 +163,31 @@ class MailSender:
     ranking: Ranking
     update: list[Update]
 
-    def __init__(self, ranking: Ranking, update: list[Update] | None = None):
+    def __init__(self, config: Config, ranking: Ranking, update: list[Update], date_to_fetch: datetime.date):
         self.ranking = ranking
-        if update is not None:
-            self.update = update
-        else:
-            self.update = list()
+        self.update = update
+        self.config = config
+        self.date_to_fetch = date_to_fetch
         self.smtp_port = 465
         self.gmail_smtp = "smtp.gmail.com"
-        self.sender_email = os.getenv("SENDER_USERNAME", "")
-        self.password = os.getenv("SENDER_PASSWORD", "")
-        if self.sender_email is None or self.password is None:
-            if self.sender_email is None:
-                print("Sender mail not set")
-            if self.password is None:
-                print("Password not set")
-            raise ValueError
 
     def send_mails(self):
-        recipients_string = os.getenv("RECIPIENTS")
-        board_recipients_string = os.getenv("BOARD_RECIPIENTS")
-        if recipients_string is not None:
-            recipients = recipients_string.split(",")
+        if len(self.config.recipients) > 0:
             message = self._build_message()
-            self._send_mails(recipients, message)
-        if board_recipients_string is not None:
-            board_recipients = board_recipients_string.split(",")
+            self._send_mails(self.config.recipients, message)
+        if len(self.config.board_recipients) > 0:
             message = self._build_message(is_board_update=True)
-            self._send_mails(board_recipients, message)
+            self._send_mails(self.config.board_recipients, message)
 
-    def _send_mails(self, recipients: list[str], message: MIMEMultipart):
+    def _send_mails(self, recipients: Sequence[str], message: MIMEMultipart):
         context = ssl.create_default_context()
 
         with smtplib.SMTP_SSL(self.gmail_smtp, self.smtp_port, context=context) as server:
-            server.login(self.sender_email, self.password)
-            server.sendmail(self.sender_email, recipients, message.as_string())
+            server.login(self.config.sender_username, self.config.sender_password)
+            for recipient in recipients:
+                del message["To"]
+                message["To"] = recipient
+                server.sendmail(self.config.sender_username, recipient, message.as_string())
 
     def _create_board_update_body(self) -> str:
         return "\n".join(build_board_line(station) for station in self.ranking.stations)
@@ -175,10 +199,10 @@ class MailSender:
 
     def _build_message(self, is_board_update: bool = False) -> MIMEMultipart:
         if is_board_update:
-            subject = f"Hellmann board update {datetime.date.today() - datetime.timedelta(days=1)}"
+            subject = f"Hellmann board update {self.date_to_fetch}"
             body = self._create_board_update_body()
         else:
-            subject = f"Hellmann update {datetime.date.today() - datetime.timedelta(days=1)}"
+            subject = f"Hellmann update {self.date_to_fetch}"
             body = self._create_body()
         message_text = MIMEMultipart("alternative")
 
@@ -186,7 +210,7 @@ class MailSender:
         message = MIMEMultipart("mixed")
 
         message.attach(message_text)
-        message["From"] = self.sender_email
+        message["From"] = self.config.sender_username
         message["Subject"] = subject
         return message
 
@@ -202,25 +226,20 @@ def missing_value_string(station_data: dict[str, Any]):
 
 
 def build_board_line(station: Station) -> str:
-    gain = ""
-    rank_change = station.rank - station.new_rank
-    rank = ""
-    score = to_comma_string(station.score)
+    line = f"{station.new_rank}. {station.name} {to_comma_string(station.score)}"
+
     if station.rank == 0:
-        return f"[color=orange]{station.new_rank}. {station.name} {score}[/color]"
+        return f"[color=orange]{line}[/color]"
+
     if station.gain != 0:
-        gain = f" [color=grey][i]+{to_comma_string(station.gain)}[/i][/color]"
-    if rank_change > 0:
-        if station.rank != 8:
-            rank = f" [color=green]({station.rank})[/color]"
-        else:
-            rank = f" [color=green]({station.rank} )[/color]"
-    elif rank_change < 0:
-        if station.rank != 8:
-            rank = f" [color=red]({station.rank})[/color]"
-        else:
-            rank = f" [color=red]({station.rank} )[/color]"
-    return f"{station.new_rank}. {station.name} {score}{gain}{rank}"
+        line += f" [color=grey][i]+{to_comma_string(station.gain)}[/i][/color]"
+
+    if station.rank != station.new_rank:
+        color = "green" if station.rank > station.new_rank else "red"
+        space = " " if station.rank == 8 else ""  # avoid the (8) smiley
+        line += f" [color={color}]({station.rank}{space})[/color]"
+
+    return line
 
 
 def get_data(start_date: datetime.date, end_date: datetime.date) -> list[dict[str, Any]]:
@@ -235,8 +254,10 @@ def get_data(start_date: datetime.date, end_date: datetime.date) -> list[dict[st
     }
     for stn in STATIONS_MAPPING.keys():
         payload.update({f"stns[{stn}]": "1"})
-    response = requests.post(knmi_url, params=payload)
-    return response.json()
+    with requests.Session() as session:
+        response = session.post(knmi_url, params=payload, timeout=10)
+        response.raise_for_status()
+        return response.json()
 
 
 def get_knmi_update(start_date: datetime.date, date_to_fetch: datetime.date) -> dict[datetime.date, list[Update]]:
@@ -262,8 +283,14 @@ def print_update_summary(update: list[Update]):
 
 
 def main():
-    start_date = datetime.date(2026, 11, 1)
-    date_to_fetch = datetime.date.today() - datetime.timedelta(days=1)
+    config = Config.from_env()
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
+    year = yesterday.year if yesterday.month >= 11 else yesterday.year - 1
+    start_date = datetime.date(year, 11, 1)
+    season_end = datetime.date(year + 1, 3, 31)
+    if yesterday > season_end:
+        return
+    date_to_fetch = yesterday
     update = get_knmi_update(start_date, date_to_fetch)
     today_update = update[date_to_fetch]
     if len(today_update) == 0:
@@ -278,8 +305,8 @@ def main():
             ranking.update_values_and_ranks(update[this_date])
         this_date = this_date + datetime.timedelta(days=1)
     ranking.update_values_ranks_and_write_files(today_update)
-    if os.getenv("SEND_MAILS"):
-        mailer = MailSender(ranking, today_update)
+    if config.send_mails:
+        mailer = MailSender(config, ranking, today_update, date_to_fetch)
         mailer.send_mails()
 
 
